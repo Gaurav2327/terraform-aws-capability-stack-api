@@ -1,0 +1,154 @@
+version: 0.2
+
+env:
+  variables:
+    GITHUB_SSH_KEY_PATH: "/root/.ssh/id_rsa"
+
+phases:
+  install:
+    commands:
+      - echo "Checking if ECS service exists..."
+      - CAPABILITY_NAME=$(jq -r '.capability_name' deployconfig.json)
+      - REFRESH_TERRAFORM=$(jq -r '.refresh_terraform' deployconfig.json)
+      - CAPABILITY_DOMAIN=$(jq -r '.capability_domain // empty' deployconfig.json)
+      - |
+        if [ -z "$CAPABILITY_DOMAIN" ]; then
+          echo "ERROR: capability_domain is required in deployconfig.json but was not found"
+          exit 1
+        fi
+      - REFRESH_TERRAFORM=$(jq -r '.refresh_terraform' deployconfig.json)
+      - TAG=$(jq -r '.tag' deployconfig.json)
+      - GIT_REF=$(jq -r '.gitref // ""' deployconfig.json)
+      - echo "CAPABILITY_NAME=$CAPABILITY_NAME CAPABILITY_DOMAIN=$CAPABILITY_DOMAIN TAG=$TAG REFRESH_TERRAFORM=$REFRESH_TERRAFORM"
+      - ECS_SERVICE=$(aws ecs describe-services --cluster "$ECS_CLUSTER_NAME" --services "$ENVIRONMENT-$CAPABILITY_NAME" --region "$AWS_DEFAULT_REGION" 2>/dev/null | jq -r '(.services // []) | map(select(.status=="ACTIVE")) | length' || echo "0")
+      - echo "ECS_SERVICE count=$ECS_SERVICE"
+      - |
+        ECS_SERVICE_NUM=$(printf '%d' "$ECS_SERVICE" 2>/dev/null || echo 0)
+        if [ "$ECS_SERVICE_NUM" -le 0 ] || [ "$REFRESH_TERRAFORM" = "true" ]; then
+          echo "Installing Terraform and setting up SSH..."
+          curl -o terraform.zip https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip
+          unzip terraform.zip
+          mv terraform /usr/local/bin/
+          rm -f terraform.zip
+          mkdir -p /root/.ssh
+          chmod 700 /root/.ssh
+          printf '%s' "$GITHUB_SSH_PRIVATE_KEY" > "$GITHUB_SSH_KEY_PATH"
+          chmod 600 "$GITHUB_SSH_KEY_PATH"
+          ssh-keyscan -H github.com >> /root/.ssh/known_hosts
+          printf 'Host github.com\n  HostName github.com\n  User git\n  IdentityFile %s\n  StrictHostKeyChecking no\n' "$GITHUB_SSH_KEY_PATH" > /root/.ssh/config
+          chmod 600 /root/.ssh/config
+        else
+          echo "ECS service exists (count: $ECS_SERVICE_NUM). Skipping Terraform/SSH setup."
+        fi
+
+  build:
+    commands:
+      - CAPABILITY_NAME=$(jq -r '.capability_name' deployconfig.json)
+      - CAPABILITY_DOMAIN=$(jq -r '.capability_domain // empty' deployconfig.json)
+      - REFRESH_TERRAFORM=$(jq -r '.refresh_terraform' deployconfig.json)
+      - TAG=$(jq -r '.tag' deployconfig.json)
+      - GIT_REF=$(jq -r '.gitref // ""' deployconfig.json)
+      - ECS_SERVICE=$(aws ecs describe-services --cluster "$ECS_CLUSTER_NAME" --services "$ENVIRONMENT-$CAPABILITY_NAME" --region "$AWS_DEFAULT_REGION" 2>/dev/null | jq -r '(.services // []) | map(select(.status=="ACTIVE")) | length' || echo "0")
+      - ECS_SERVICE_NUM=$(printf '%d' "$ECS_SERVICE" 2>/dev/null || echo 0)
+      - CALLER_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+      - SERVICE_INFRA_REMOTE_STATE_KEY=env/${TF_STATE_ACCOUNT_ID}/${AWS_DEFAULT_REGION}/capability-stack/${CAPABILITY_NAME}/service_infra.tfstate
+      - echo "TF_STATE_ACCOUNT_ID=$TF_STATE_ACCOUNT_ID TF_STATE_ROLE_ARN=$TF_STATE_ROLE_ARN State key=$SERVICE_INFRA_REMOTE_STATE_KEY"
+      - printf 'bucket  = "%s"\nkey     = "%s"\nencrypt = true\nregion  = "%s"\nassume_role = { role_arn = "%s", external_id = "atlantis-terraform" }\n' "$TERRAFORM_STATE_BUCKET_NAME" "$SERVICE_INFRA_REMOTE_STATE_KEY" "$AWS_DEFAULT_REGION" "$TF_STATE_ROLE_ARN" > backend.hcl
+      - echo "Generated backend.hcl:" && cat backend.hcl
+      - sed -i "s#<ACCOUNT_ID>#$CALLER_ACCOUNT_ID#g" taskdef.json
+      - sed -i "s#<AWS_REGION>#$AWS_DEFAULT_REGION#g" taskdef.json
+      - zip -r artifact.zip taskdef.json deployconfig.json
+      - |
+        if [ "$ECS_SERVICE_NUM" -gt 0 ] && [ "$REFRESH_TERRAFORM" != "true" ]; then
+          echo "ECS service exists, uploading artifacts to S3..."
+          aws s3 cp artifact.zip "s3://$ARTIFACT_BUCKET/triggers/$ENVIRONMENT/$CAPABILITY_NAME/artifact.zip" \
+            --metadata commit="${GIT_REF}",codepipeline-artifact-revision-summary="${TAG}"
+        else
+          echo "ECS service does not exist OR Refresh requested. Running Terraform..."
+          export TF_VAR_service_name="$CAPABILITY_NAME"
+          export TF_VAR_environment="$ENVIRONMENT"
+          export TF_VAR_cluster_name="$ECS_CLUSTER_NAME"
+          export TF_VAR_artifacts_bucket="$ARTIFACT_BUCKET"
+          echo "Testing SSH connection to GitHub..."
+          ssh -T git@github.com 2>&1 || true
+          echo "Cloning repo: git@github.com:fortis-internal/$GITHUB_REPO.git branch: $SOURCE_BRANCH"
+          git clone --branch "$SOURCE_BRANCH" --single-branch "git@github.com:fortis-internal/$GITHUB_REPO.git" repo || {
+            echo "ERROR: git clone failed. Check SSH key, repo name ($GITHUB_REPO) and branch ($SOURCE_BRANCH)."
+            exit 1
+          }
+          echo "Clone succeeded. Contents of repo/:"
+          ls repo/
+          if [ ! -d "repo/service_infra" ]; then
+            echo "ERROR: repo does not contain service_infra directory. Found:"
+            ls repo/
+            exit 1
+          fi
+          cp taskdef.json deployconfig.json repo/
+          cp backend.hcl repo/
+          cd repo/service_infra
+          VAR_FILE="../config/us-east-1/${CONFIG_ENV_DIR:-dev}/service_infra/config.tfvars"
+          echo "Using var-file: $VAR_FILE"
+          terraform init -backend-config=../backend.hcl
+          if [ "$REFRESH_TERRAFORM" = "destroy" ]; then
+            echo "DESTROY mode requested. Running terraform destroy..."
+            terraform destroy -auto-approve -var-file="$VAR_FILE"
+            TERRAFORM_EXIT_CODE=$?
+            if [ $TERRAFORM_EXIT_CODE -ne 0 ]; then
+              echo "Terraform destroy failed with exit code $TERRAFORM_EXIT_CODE."
+              exit $TERRAFORM_EXIT_CODE
+            fi
+            echo "Terraform destroy complete. All service_infra resources deleted."
+            cd ../..
+          else
+            echo "Importing any pre-existing orphaned resources from previous partial applies..."
+            PIPELINE_NAME="${TF_VAR_environment}-${TF_VAR_service_name}-ecs-pipeline"
+            EB_ROLE="${TF_VAR_environment}-${TF_VAR_service_name}-eventbridge"
+            DEPLOY_APP="${TF_VAR_environment}-${TF_VAR_service_name}"
+            terraform import -var-file="$VAR_FILE" 'module.pipeline.aws_iam_role.eventbridge' "$EB_ROLE" 2>/dev/null && echo "Imported eventbridge role" || echo "eventbridge role not found or already in state, skipping"
+            terraform import -var-file="$VAR_FILE" 'module.pipeline.aws_codepipeline.this' "$PIPELINE_NAME" 2>/dev/null && echo "Imported codepipeline" || echo "codepipeline not found or already in state, skipping"
+
+            # Import existing TGs from CodeDeploy to prevent recreation (same pattern as reconciliation repo)
+            echo "Looking up existing target groups from CodeDeploy: $DEPLOY_APP"
+            EXISTING_TG0_NAME=$(aws deploy get-deployment-group \
+              --application-name "$DEPLOY_APP" --deployment-group-name "$DEPLOY_APP" \
+              --region "$AWS_DEFAULT_REGION" 2>/dev/null | \
+              jq -r '.deploymentGroupInfo.loadBalancerInfo.targetGroupPairInfoList[0].targetGroups[0].name // empty')
+            EXISTING_TG1_NAME=$(aws deploy get-deployment-group \
+              --application-name "$DEPLOY_APP" --deployment-group-name "$DEPLOY_APP" \
+              --region "$AWS_DEFAULT_REGION" 2>/dev/null | \
+              jq -r '.deploymentGroupInfo.loadBalancerInfo.targetGroupPairInfoList[0].targetGroups[1].name // empty')
+            echo "Existing TG names: TG0=$EXISTING_TG0_NAME TG1=$EXISTING_TG1_NAME"
+            if [ -n "$EXISTING_TG0_NAME" ]; then
+              TG0_ARN=$(aws elbv2 describe-target-groups --names "$EXISTING_TG0_NAME" \
+                --region "$AWS_DEFAULT_REGION" 2>/dev/null | jq -r '.TargetGroups[0].TargetGroupArn // empty')
+              [ -n "$TG0_ARN" ] && terraform import -var-file="$VAR_FILE" 'aws_lb_target_group.this[0]' "$TG0_ARN" 2>/dev/null \
+                && echo "Imported TG0: $TG0_ARN" || echo "TG0 already in state or not found, skipping"
+            fi
+            if [ -n "$EXISTING_TG1_NAME" ]; then
+              TG1_ARN=$(aws elbv2 describe-target-groups --names "$EXISTING_TG1_NAME" \
+                --region "$AWS_DEFAULT_REGION" 2>/dev/null | jq -r '.TargetGroups[0].TargetGroupArn // empty')
+              [ -n "$TG1_ARN" ] && terraform import -var-file="$VAR_FILE" 'aws_lb_target_group.this[1]' "$TG1_ARN" 2>/dev/null \
+                && echo "Imported TG1: $TG1_ARN" || echo "TG1 already in state or not found, skipping"
+            fi
+            if [ -n "$TG0_ARN" ]; then
+              LISTENER_RULE_ARN=$(aws elbv2 describe-rules --region "$AWS_DEFAULT_REGION" \
+                --query "Rules[?Actions[?ForwardConfig.TargetGroups[?TargetGroupArn=='$TG0_ARN']]].RuleArn" \
+                --output text 2>/dev/null | head -1)
+              [ -n "$LISTENER_RULE_ARN" ] && terraform import -var-file="$VAR_FILE" 'aws_alb_listener_rule.ecs' "$LISTENER_RULE_ARN" 2>/dev/null \
+                && echo "Imported listener rule: $LISTENER_RULE_ARN" || echo "Listener rule already in state or not found, skipping"
+            fi
+
+            terraform apply -auto-approve -var-file="$VAR_FILE"
+            TERRAFORM_EXIT_CODE=$?
+            if [ $TERRAFORM_EXIT_CODE -ne 0 ]; then
+              echo "Terraform apply failed with exit code $TERRAFORM_EXIT_CODE. Aborting."
+              exit $TERRAFORM_EXIT_CODE
+            fi
+            cd ../..
+            echo "Waiting 30s for IAM and EventBridge to sync..."
+            sleep 30
+            echo "Uploading artifacts to S3..."
+            aws s3 cp artifact.zip "s3://$ARTIFACT_BUCKET/triggers/$ENVIRONMENT/$CAPABILITY_NAME/artifact.zip" \
+              --metadata commit="${GIT_REF}",codepipeline-artifact-revision-summary="${TAG}"
+          fi
+        fi

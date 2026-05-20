@@ -1,0 +1,35 @@
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+  build:
+    commands:
+      - echo "Updating ECS task definition..."
+      - sed -i "s#<ROLE_ARN>#$ROLE_ARN#g" taskdef.json
+      - sed -i "s#<TASK_ROLE_ARN>#$TASK_ROLE_ARN#g" taskdef.json
+      - sed -i "s#<ENVIRONMENT_NAME>#$ENVIRONMENT_NAME#g" taskdef.json
+      - echo "Extracting values from taskdef.json"
+      - CONTAINER_NAME=$(jq -r '.containerDefinitions[0].name' taskdef.json)
+      - CONTAINER_PORT=$(jq -r '.containerDefinitions[0].portMappings[0].containerPort' taskdef.json)
+      - echo "Creating appspec.yaml"
+      - |
+        cat <<EOF > appspec.yaml
+        version: 0.0
+        Resources:
+          - TargetService:
+              Type: AWS::ECS::Service
+              Properties:
+                TaskDefinition: <TASK_DEFINITION>
+                LoadBalancerInfo:
+                  ContainerName: "$CONTAINER_NAME"
+                  ContainerPort: $CONTAINER_PORT
+        EOF
+      - echo "Generated appspec.yaml:"
+      - cat appspec.yaml
+
+artifacts:
+  files:
+    - taskdef.json
+    - appspec.yaml

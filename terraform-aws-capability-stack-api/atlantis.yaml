@@ -1,0 +1,47 @@
+version: 3
+delete_source_branch_on_merge: true
+parallel_plan: false
+parallel_apply: false
+
+projects:
+  - name: dev
+    dir: ./core_infra
+    workflow: dev
+  - name: dev-service-infra
+    dir: ./service_infra
+    workflow: dev-service-infra
+
+
+workflows:
+  dev:
+    plan:
+      steps:
+        - run: rm -rf .terraform
+        - init:
+            extra_args: [ "-backend-config=../config/us-east-1/dev/core_infra/backend.hcl" ]
+        - plan:
+            extra_args: [ "-var-file=../config/us-east-1/dev/core_infra/config.tfvars" ]
+    apply:
+      steps:
+        - init:
+            extra_args: [ "-backend-config=../config/us-east-1/dev/core_infra/backend.hcl" ]
+        - apply:
+            extra_args: [ "-var-file=../config/us-east-1/dev/core_infra/config.tfvars" ]
+
+  dev-service-infra:
+    plan:
+      steps:
+        - run: rm -rf .terraform
+        - init:
+            extra_args: [ "-backend-config=../config/us-east-1/dev/service_infra/backend.hcl", "-reconfigure" ]
+        - run: terraform state list | grep -qF 'aws_ecs_task_definition.this[0]' && terraform state rm 'aws_ecs_task_definition.this[0]' || true
+        - run: terraform state list | grep -qF 'aws_alb_listener_rule.ecs' && terraform state rm 'aws_alb_listener_rule.ecs' || true
+        - run: terraform state list | grep -qF 'random_integer.tg_suffix' && terraform state rm 'random_integer.tg_suffix' || true
+        - plan:
+            extra_args: [ "-var-file=../config/us-east-1/dev/service_infra/config.tfvars" ]
+    apply:
+      steps:
+        - init:
+            extra_args: [ "-backend-config=../config/us-east-1/dev/service_infra/backend.hcl", "-reconfigure" ]
+        - apply:
+            extra_args: [ "-var-file=../config/us-east-1/dev/service_infra/config.tfvars" ]

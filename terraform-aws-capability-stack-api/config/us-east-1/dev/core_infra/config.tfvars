@@ -1,0 +1,22 @@
+region                             = "us-east-1"
+atlantis_role_arn                  = "arn:aws:iam::106604655476:role/atlantis-role"
+atlantis_artifacts_access_role_arn = "arn:aws:iam::450873725414:role/atlantis-role"
+environment                        = "zeamster-dev"
+service                            = "api"
+service_is_external                = false
+vpc_id                             = "vpc-9306b2e9"
+private_subnets                    = ["subnet-01824e92fc8a84091", "subnet-09d7c748630204f8d", "subnet-013217708a88e1fdd"]
+alb_subnets                        = ["subnet-09d7c748630204f8d", "subnet-03d9053ed62f8debb", "subnet-0dcba85928c6b6206"]
+alb_acm_domain_name                = "*.develop.zeamster.com"
+enable_deletion_protection         = false
+terraform_state_bucket_name        = "fortis-terraform-centralized-state"
+repo_name                          = "terraform-aws-capability-stack-api"
+source_branch                      = "DPM-2617-blue-green-setup"
+ecr_pull_accounts                  = ["106604655476"]
+ecr_push_accounts                  = []
+create_ecr                         = true
+iac_source                         = replace(path.cwd, "/^.*\\/(terraform-transactions-aws-capability-stack-api)\\/(?:\\d+\\/default\\/)?(.*)$/", "$1/$2")
+tags = {
+  terraform = "true"
+  service   = "api"
+}
